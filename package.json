@@ -1,0 +1,25 @@
+{
+  "name": "@sageox/attest-exec-ios-simulator",
+  "version": "0.1.0-dev.0",
+  "private": true,
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/sageox/attest-exec-ios-simulator.git" },
+  "description": "Drive an iOS Simulator with Attest, AXe and simctl on macOS",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+  },
+  "files": ["dist", "example/attest.server.ts", "example/drivers", "example/acceptance/*.md", "example/acceptance/business-actions", "example/acceptance/features", "example/acceptance/verifications"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "node --test ios-ui.test.mjs"
+  },
+  "peerDependencies": { "@sageox/attest": "^0.4.0" },
+  "overrides": { "@ai-sdk/provider-utils@3": { "undici": "6.29.2" } },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.9.3"
+  }
+}
