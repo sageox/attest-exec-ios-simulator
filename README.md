@@ -71,6 +71,23 @@ suppresses screenshots, rejects explicit `describe` requests and hides backend
 error text. Only an explicit boolean `false` resumes capture. Internal
 element waits can still confirm when the sensitive screen has closed.
 
+## Select a Duo display
+
+Use AXe 2.2.0 and an iPhone Duo simulator with iOS 27.1 or newer. Set the
+posture on a dedicated booted simulator before starting the session.
+
+```sh
+axe hinge set open --udid "$ATTEST_MOBILE_DEVICE" --timeout 15
+axe displays --udid "$ATTEST_MOBILE_DEVICE"
+```
+
+Pass `display: 'inner'` to `iosUiExecutor` for the open Duo or `'outer'` for
+the closed Duo. The driver binds reads, input and screenshots to the active
+screen's ID and UUID. If the screen changes, the driver refuses to redirect
+the operation to the other display. A missing screenshot fails a visible
+action in this mode. Private steps continue to suppress screenshots.
+Omit `display` for ordinary single-screen simulators.
+
 ## Implement another device backend
 
 Implement `IosUiBackend` for one device and pass it to `createIosUi` in the

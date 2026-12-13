@@ -42,6 +42,7 @@ export type ActionPayloads = {
 export type ActionKind = keyof ActionPayloads
 
 type AppConfig = {
+  display?: 'inner' | 'outer' | null
   appId: string
   /** Where a clean install's dev client finds its JS bundle, or null for a build that embeds one. */
   devServerUrl: string | null
@@ -244,7 +245,7 @@ export function simulatorBackend(deps: {
     return result
   }
 
-  async function axe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
+  async function runAxe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
     const result = await run(config.axeBin, ['--output', 'json', ...args, '--udid', udid], { timeoutMs, stdin })
     if (result.timedOut) throw new ActionError('timeout', `${what} did not finish within ${timeoutMs}ms`)
     let envelope: AxeEnvelope
@@ -265,6 +266,29 @@ export function simulatorBackend(deps: {
     return envelope.data?.result
   }
 
+  // Resolve once per session. AXe rejects a stale ID/UUID if the device
+  // folds or restarts. Never follow the newly active screen mid-action.
+  let pinned: string[] | undefined
+  async function screenFlags(): Promise<string[]> {
+    if (!config.display) return []
+    if (pinned) return pinned
+    const info = await runAxe(['displays'], AXE_OVERHEAD_MS, 'inspect displays') as {
+      activeScreen?: { id: number; uuid: string; role: string; state: string }
+    } | undefined
+    const screen = info?.activeScreen
+    if (!screen || screen.role !== config.display || screen.state !== 'on' ||
+        !Number.isInteger(screen.id) || typeof screen.uuid !== 'string' || !screen.uuid) {
+      throw new ActionError('command-failed', `The requested ${config.display} display is not active`)
+    }
+    pinned = ['--screen-id', String(screen.id), '--screen-uuid', screen.uuid]
+    return pinned
+  }
+
+  async function axe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
+    if (!config.display) return runAxe(args, timeoutMs, what, stdin)
+    return runAxe([...args, '--input-mode', 'selected', ...await screenFlags()], timeoutMs, what, stdin)
+  }
+
   function selector(target: Target, prefix = ''): string[] {
     const withType = (flag: string[]) => (target.elementType && prefix === '' ? [...flag, '--element-type', target.elementType] : flag)
     if ('id' in target) return withType([`--${prefix}id`, target.id])
@@ -275,7 +299,9 @@ export function simulatorBackend(deps: {
   }
 
   async function describe(timeoutMs = AXE_OVERHEAD_MS): Promise<UiElement[]> {
-    const tree = await axe(['describe-ui', '--minimal-keys'], Math.min(timeoutMs, AXE_OVERHEAD_MS), 'describe-ui')
+    // Selected reads do not accept --minimal-keys.
+    const args = config.display ? ['describe-ui'] : ['describe-ui', '--minimal-keys']
+    const tree = await axe(args, Math.min(timeoutMs, AXE_OVERHEAD_MS), 'describe-ui')
     if (!Array.isArray(tree)) throw new ActionError('command-failed', 'describe-ui returned no element list')
     return flattenAxeTree(tree as AxeNode[])
   }
@@ -310,6 +336,7 @@ export function simulatorBackend(deps: {
 
   async function launch(clearState: boolean) {
     if (clearState && !deps.disposable) throw new ActionError('invalid-request', 'clean installs require a matching disposable simulator name and UDID')
+    if (config.display) await screenFlags()
     await terminate()
     if (clearState) {
       if (!deps.artifactsDir) throw new ActionError('invalid-request', 'a clean install needs a provisioned session')
@@ -344,7 +371,11 @@ export function simulatorBackend(deps: {
   async function screenshot(): Promise<Buffer> {
     const file = join(deps.artifactsDir, `.capture-${process.pid}.png`)
     try {
-      await simctl(['io', udid, 'screenshot', '--type=png', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      if (config.display) {
+        await runAxe(['screenshot', ...await screenFlags(), '--output', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      } else {
+        await simctl(['io', udid, 'screenshot', '--type=png', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      }
       return readFileSync(file)
     } finally {
       rmSync(file, { force: true })
@@ -572,10 +603,9 @@ export function createIosUi(deps: IosUiDeps) {
         writeFileSync(join(deps.artifactsDir, name), await backend.screenshot())
         evidence.push({ kind: 'screenshot', path: `mobile/${name}`, label: `after: ${label}` })
       } catch (e) {
-        // A `screenshot` step with no picture has not done its one job. For
-        // any other action its own outcome stands: a missing picture is not
-        // a reason to fail a tap that worked.
-        if (kind === 'screenshot' && status === 'completed') {
+        // A pinned display promises matching evidence. Do not report a
+        // successful action if the display changed before capture.
+        if ((kind === 'screenshot' || config.display) && status === 'completed') {
           status = 'failed'
           failure = { code: 'command-failed', message: e instanceof Error ? e.message : String(e) }
         }

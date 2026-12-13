@@ -67,9 +67,10 @@ function simulator(opts = {}) {
     } else calls.push(sub === 'gesture' ? args[3] : sub)
     return axeOk()
   }
-  const backend = simulatorBackend({ config: CONFIG, udid: 'UDID-1', disposable: opts.disposable ?? true, artifactsDir, run })
+  const config = { ...CONFIG, display: opts.display }
+  const backend = simulatorBackend({ config, udid: 'UDID-1', disposable: opts.disposable ?? true, artifactsDir, run })
   const ui = createIosUi({
-    config: CONFIG, backend, artifactsDir: opts.unprovisioned ? '' : artifactsDir,
+    config, backend, artifactsDir: opts.unprovisioned ? '' : artifactsDir,
     secret: (name) => ({ EMAIL, PASSWORD: 'hunter22' })[name],
     // A clock that advances only when the code under test sleeps.
     now: () => t, sleep: async (ms) => void (t += ms),
@@ -97,6 +98,56 @@ it('serializes backend input through capture so each row shows its own screen', 
   assert.deepEqual(rows.map((row) => row.status), ['completed', 'completed'])
   assert.equal(readFileSync(join(artifactsDir, '001-tap.png'), 'utf8'), 'first')
   assert.equal(readFileSync(join(artifactsDir, '002-tap.png'), 'utf8'), 'second')
+})
+
+describe('selected displays', () => {
+  const inner = { id: 3, uuid: 'inner-uuid', role: 'inner', state: 'on' }
+  it('pins one identity across input, readiness and the tap screenshot', async () => {
+    const invoked = []
+    let resolutions = 0
+    const record = (args) => { invoked.push(args) }
+    const sim = simulator({ display: 'inner', handlers: {
+      displays: () => { resolutions++; return axeOk({ activeScreen: inner }) },
+      tap: record,
+      'describe-ui': record,
+      screenshot: (args) => {
+        record(args)
+        writeFileSync(args[args.lastIndexOf('--output') + 1], PNG)
+        return axeOk()
+      },
+    } })
+    const result = await sim.act('tap', { target: FIELD, ready: FIELD, timeoutMs: 1000 })
+    assert.equal(result.status, 'completed')
+    assert.equal(resolutions, 1)
+    assert.deepEqual(invoked.map((args) => args[2]), ['tap', 'describe-ui', 'screenshot'])
+    for (const args of invoked) {
+      assert.equal(args[args.indexOf('--screen-id') + 1], '3')
+      assert.equal(args[args.indexOf('--screen-uuid') + 1], inner.uuid)
+      assert.equal(args.includes('--input-mode'), args[2] !== 'screenshot')
+      assert.ok(!args.includes('--minimal-keys'))
+    }
+    assert.equal(result.evidence[0].path, 'mobile/001-tap.png')
+  })
+
+  it('refuses a wrong screen before sending input or resetting an app', async () => {
+    const sim = simulator({ display: 'outer', handlers: { displays: () => axeOk({ activeScreen: inner }) } })
+    assert.equal((await sim.act('launch', { clearState: true })).status, 'failed')
+    assert.equal((await sim.act('tap', { target: FIELD, timeoutMs: 500 })).status, 'failed')
+    assert.deepEqual(sim.calls, [])
+    assert.deepEqual(sim.pictures(), [])
+  })
+
+  it('reports a fold between tap and capture without a fallback or replay', async () => {
+    const sim = simulator({ display: 'inner', handlers: {
+      displays: () => axeOk({ activeScreen: inner }),
+      screenshot: () => axeError('screenChanged', 'selected screen changed'),
+    } })
+    const result = await sim.act('tap', { target: FIELD, timeoutMs: 500 })
+    assert.equal(result.status, 'failed')
+    assert.match(result.raw.error.message, /selected screen changed/)
+    assert.deepEqual(result.evidence, [])
+    assert.deepEqual(sim.calls, ['tap'])
+  })
 })
 
 describe('ios-ui actions', () => {
