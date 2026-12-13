@@ -88,6 +88,11 @@ the operation to the other display. A missing screenshot fails a visible
 action in this mode. Private steps continue to suppress screenshots.
 Omit `display` for ordinary single-screen simulators.
 
+Selected typing requires a text field with a stable accessibility ID. AXe
+checks the focused field against that ID. For an app that accepts startup
+arguments, set `launchArgs` in the executor options. Use only non-secret
+values because these arguments appear in the process list.
+
 ## Implement another device backend
 
 Implement `IosUiBackend` for one device and pass it to `createIosUi` in the

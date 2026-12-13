@@ -129,6 +129,60 @@ describe('selected displays', () => {
     assert.equal(result.evidence[0].path, 'mobile/001-tap.png')
   })
 
+  it('waits through startup before sending a single selected tap with a bounded timeout', async () => {
+    let reads = 0
+    const taps = []
+    const sim = simulator({ display: 'inner', handlers: {
+      displays: () => axeOk({ activeScreen: inner }),
+      'describe-ui': () => ++reads === 1 ? axeError('observationFailed', 'launching') : axeOk([node(FIELD.id)]),
+      tap: (args) => { taps.push(args[args.indexOf('--wait-timeout') + 1]) },
+      screenshot: (args) => {
+        writeFileSync(args[args.lastIndexOf('--output') + 1], PNG)
+        return axeOk()
+      },
+    } })
+    const result = await sim.act('tap', { target: FIELD, timeoutMs: 180_000 })
+    assert.equal(result.status, 'completed')
+    assert.equal(reads, 2)
+    assert.deepEqual(taps, ['10'])
+  })
+
+  it('requires the field ID and pins it on every selected keyboard operation', async () => {
+    const keys = []
+    const record = (args) => { keys.push(args[args.indexOf('--focus-id') + 1]) }
+    const sim = simulator({ display: 'inner', dropAfter: [1], handlers: {
+      displays: () => axeOk({ activeScreen: inner }),
+      type: record,
+      'key-sequence': record,
+    } })
+    const bad = await sim.act('type', { target: { label: 'Email' }, secret: 'EMAIL', timeoutMs: 1000 })
+    assert.equal(bad.status, 'failed')
+    assert.deepEqual(sim.calls, [])
+    const result = await sim.act('type', { target: FIELD, secret: 'EMAIL', timeoutMs: 1000 })
+    assert.equal(result.status, 'completed')
+    assert.ok(keys.length >= 3)
+    assert.ok(keys.every((id) => id === FIELD.id))
+    assert.deepEqual(sim.pictures(), [])
+  })
+
+  it('checks the selected screen between gestures without using legacy scroll flags', async () => {
+    const gestures = []
+    const sim = simulator({ display: 'inner', handlers: {
+      displays: () => axeOk({ activeScreen: inner }),
+      'describe-ui': () => axeOk(gestures.length ? [node(FIELD.id)] : []),
+      gesture: (args) => { gestures.push(args) },
+      screenshot: (args) => {
+        writeFileSync(args[args.lastIndexOf('--output') + 1], PNG)
+        return axeOk()
+      },
+    } })
+    const result = await sim.act('swipe', { direction: 'up', until: FIELD })
+    assert.equal(result.status, 'completed')
+    assert.equal(gestures.length, 1)
+    assert.ok(!gestures[0].includes('--until-id'))
+    assert.ok(gestures[0].includes(inner.uuid))
+  })
+
   it('refuses a wrong screen before sending input or resetting an app', async () => {
     const sim = simulator({ display: 'outer', handlers: { displays: () => axeOk({ activeScreen: inner }) } })
     assert.equal((await sim.act('launch', { clearState: true })).status, 'failed')
