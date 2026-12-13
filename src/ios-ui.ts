@@ -42,6 +42,8 @@ export type ActionPayloads = {
 export type ActionKind = keyof ActionPayloads
 
 type AppConfig = {
+  display?: 'inner' | 'outer' | null
+  launchArgs?: string[]
   appId: string
   /** Where a clean install's dev client finds its JS bundle, or null for a build that embeds one. */
   devServerUrl: string | null
@@ -219,8 +221,8 @@ export interface IosUiBackend {
   terminate(): Promise<void>
   describe(timeoutMs?: number): Promise<UiElement[]>
   tap(target: Target, timeoutMs: number): Promise<void>
-  sendKeys(text: string): Promise<void>
-  clearField(count: number): Promise<void>
+  sendKeys(text: string, focusId?: string): Promise<void>
+  clearField(count: number, focusId?: string): Promise<void>
   swipe(direction: SwipeDirection, until: Target | null): Promise<void>
   pressKey(key: Key): Promise<void>
   screenshot(): Promise<Uint8Array>
@@ -244,7 +246,7 @@ export function simulatorBackend(deps: {
     return result
   }
 
-  async function axe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
+  async function runAxe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
     const result = await run(config.axeBin, ['--output', 'json', ...args, '--udid', udid], { timeoutMs, stdin })
     if (result.timedOut) throw new ActionError('timeout', `${what} did not finish within ${timeoutMs}ms`)
     let envelope: AxeEnvelope
@@ -265,6 +267,29 @@ export function simulatorBackend(deps: {
     return envelope.data?.result
   }
 
+  // Resolve once per session. AXe rejects a stale ID/UUID if the device
+  // folds or restarts. Never follow the newly active screen mid-action.
+  let pinned: string[] | undefined
+  async function screenFlags(): Promise<string[]> {
+    if (!config.display) return []
+    if (pinned) return pinned
+    const info = await runAxe(['displays'], AXE_OVERHEAD_MS, 'inspect displays') as {
+      activeScreen?: { id: number; uuid: string; role: string; state: string }
+    } | undefined
+    const screen = info?.activeScreen
+    if (!screen || screen.role !== config.display || screen.state !== 'on' ||
+        !Number.isInteger(screen.id) || typeof screen.uuid !== 'string' || !screen.uuid) {
+      throw new ActionError('command-failed', `The requested ${config.display} display is not active`)
+    }
+    pinned = ['--screen-id', String(screen.id), '--screen-uuid', screen.uuid]
+    return pinned
+  }
+
+  async function axe(args: string[], timeoutMs: number, what: string, stdin?: string): Promise<unknown> {
+    if (!config.display) return runAxe(args, timeoutMs, what, stdin)
+    return runAxe([...args, '--input-mode', 'selected', ...await screenFlags()], timeoutMs, what, stdin)
+  }
+
   function selector(target: Target, prefix = ''): string[] {
     const withType = (flag: string[]) => (target.elementType && prefix === '' ? [...flag, '--element-type', target.elementType] : flag)
     if ('id' in target) return withType([`--${prefix}id`, target.id])
@@ -275,7 +300,9 @@ export function simulatorBackend(deps: {
   }
 
   async function describe(timeoutMs = AXE_OVERHEAD_MS): Promise<UiElement[]> {
-    const tree = await axe(['describe-ui', '--minimal-keys'], Math.min(timeoutMs, AXE_OVERHEAD_MS), 'describe-ui')
+    // Selected reads do not accept --minimal-keys.
+    const args = config.display ? ['describe-ui'] : ['describe-ui', '--minimal-keys']
+    const tree = await axe(args, Math.min(timeoutMs, AXE_OVERHEAD_MS), 'describe-ui')
     if (!Array.isArray(tree)) throw new ActionError('command-failed', 'describe-ui returned no element list')
     return flattenAxeTree(tree as AxeNode[])
   }
@@ -286,18 +313,24 @@ export function simulatorBackend(deps: {
     await axe(['tap', ...selector(target), '--wait-timeout', String(waitSeconds)], timeoutMs + AXE_OVERHEAD_MS, `tap ${describeTarget(target)}`)
   }
 
-  async function sendKeys(text: string) {
-    await axe(['type', '--stdin'], AXE_OVERHEAD_MS + text.length * TYPE_MS_PER_CHAR, 'type', text)
+  function focusFlags(focusId?: string): string[] {
+    if (!config.display) return []
+    if (!focusId) throw new ActionError('invalid-request', 'Selected typing needs a text field ID')
+    return ['--focus-id', focusId]
   }
 
-  async function clearField(count: number) {
+  async function sendKeys(text: string, focusId?: string) {
+    await axe(['type', '--stdin', ...focusFlags(focusId)], AXE_OVERHEAD_MS + text.length * TYPE_MS_PER_CHAR, 'type', text)
+  }
+
+  async function clearField(count: number, focusId?: string) {
     // Typed text is capped at MAX_TYPED_CHARS; a longer field was not filled here.
     let left = Math.min(count, MAX_TYPED_CHARS)
     while (left > 0) {
       const n = Math.min(left, KEYS_PER_SEQUENCE)
       const keycodes = Array.from({ length: n }, () => KEY_CODES.delete).join(',')
       // 20 ms between keys: AXe's 100 ms default would spend 10 s on a long field.
-      await axe(['key-sequence', '--keycodes', keycodes, '--delay', '0.02'], AXE_OVERHEAD_MS, 'clear field')
+      await axe(['key-sequence', '--keycodes', keycodes, '--delay', '0.02', ...focusFlags(focusId)], AXE_OVERHEAD_MS, 'clear field')
       left -= n
     }
   }
@@ -310,6 +343,7 @@ export function simulatorBackend(deps: {
 
   async function launch(clearState: boolean) {
     if (clearState && !deps.disposable) throw new ActionError('invalid-request', 'clean installs require a matching disposable simulator name and UDID')
+    if (config.display) await screenFlags()
     await terminate()
     if (clearState) {
       if (!deps.artifactsDir) throw new ActionError('invalid-request', 'a clean install needs a provisioned session')
@@ -338,13 +372,17 @@ export function simulatorBackend(deps: {
       await simctl(['keychain', udid, 'reset'], LIFECYCLE_TIMEOUT_MS, 'keychain reset')
       await simctl(['install', udid, appCopy], INSTALL_TIMEOUT_MS, 'install')
     }
-    await simctl(['launch', udid, config.appId], LIFECYCLE_TIMEOUT_MS, `launch ${config.appId}`)
+    await simctl(['launch', udid, config.appId, ...(config.launchArgs ?? [])], LIFECYCLE_TIMEOUT_MS, `launch ${config.appId}`)
   }
 
   async function screenshot(): Promise<Buffer> {
     const file = join(deps.artifactsDir, `.capture-${process.pid}.png`)
     try {
-      await simctl(['io', udid, 'screenshot', '--type=png', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      if (config.display) {
+        await runAxe(['screenshot', ...await screenFlags(), '--output', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      } else {
+        await simctl(['io', udid, 'screenshot', '--type=png', file], CAPTURE_TIMEOUT_MS, 'screenshot')
+      }
       return readFileSync(file)
     } finally {
       rmSync(file, { force: true })
@@ -353,6 +391,17 @@ export function simulatorBackend(deps: {
 
   async function swipe(direction: SwipeDirection, until: Target | null) {
     const args = ['gesture', `scroll-${direction}`]
+    if (config.display && until) {
+      // Selected gestures cannot use AXe's --until flags. Check the pinned
+      // tree between individual gestures and stop on any read or input error.
+      for (let i = 0; i <= MAX_SWIPES; i++) {
+        if ((await describe()).some((e) => matches(e, until))) return
+        if (i === MAX_SWIPES) break
+        await axe(args, AXE_OVERHEAD_MS, `swipe ${direction}`)
+        await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
+      }
+      throw new ActionError('element-not-found', 'Scroll target did not appear')
+    }
     if (until) args.push(...selector(until, 'until-'), '--max-swipes', String(MAX_SWIPES))
     await axe(args, AXE_OVERHEAD_MS + (until ? MAX_SWIPES * SWIPE_STEP_MS : 0), `swipe ${direction}`)
   }
@@ -408,6 +457,16 @@ export function createIosUi(deps: IosUiDeps) {
     throw new ActionError('timeout', `${describeTarget(target)} was not ${state} within ${timeoutMs}ms${why}`)
   }
 
+  async function tapTarget(target: Target, timeoutMs: number) {
+    // AXe caps selected-display waits at 30 seconds and an app can still
+    // be starting. Poll with read-only requests before issuing a single tap.
+    if (config.display && timeoutMs > 10_000) {
+      const { waitedMs } = await waitFor(target, 'visible', timeoutMs)
+      timeoutMs = Math.min(10_000, Math.max(1, timeoutMs - waitedMs))
+    }
+    await backend.tap(target, timeoutMs)
+  }
+
   /** Waits for the target field to show `text`. Reports what it last saw as a
    *  length only: the text may be a credential. */
   async function readBack(target: Target, text: string): Promise<{ ok: boolean; shown: number | null; why: string }> {
@@ -445,13 +504,14 @@ export function createIosUi(deps: IosUiDeps) {
    *  whichever attempt landed. */
   async function typeInto(target: Target, text: string): Promise<boolean> {
     await sleep(FOCUS_SETTLE_MS)
-    await backend.sendKeys(text)
+    const focusId = 'id' in target ? target.id : undefined
+    await backend.sendKeys(text, focusId)
     if (text === '') return false
     const first = await readBack(target, text)
     if (first.ok) return false
-    await backend.clearField(first.shown ?? text.length)
+    await backend.clearField(first.shown ?? text.length, focusId)
     for (const piece of slowPieces(text)) {
-      await backend.sendKeys(piece)
+      await backend.sendKeys(piece, focusId)
       await sleep(SLOW_PIECE_PAUSE_MS)
     }
     const second = await readBack(target, text)
@@ -480,7 +540,7 @@ export function createIosUi(deps: IosUiDeps) {
         await backend.terminate()
         return { terminated: true }
       case 'tap':
-        await backend.tap(p.target as Target, p.timeoutMs as number)
+        await tapTarget(p.target as Target, p.timeoutMs as number)
         return { tapped: true }
       case 'type': {
         const payload = p as ActionPayloads['type']
@@ -492,12 +552,15 @@ export function createIosUi(deps: IosUiDeps) {
           text = value
         }
         if (text.length > MAX_TYPED_CHARS) throw new ActionError('invalid-request', `text is longer than ${MAX_TYPED_CHARS} characters`)
+        if (config.display && (!payload.target || !('id' in payload.target) || !payload.target.id)) {
+          throw new ActionError('invalid-request', 'Selected typing needs a text field ID')
+        }
         // The length only in the result: the text may be a credential.
         if (!payload.target) {
           await backend.sendKeys(text)
           return { typedCharacters: text.length }
         }
-        await backend.tap(payload.target, payload.timeoutMs)
+        await tapTarget(payload.target, payload.timeoutMs)
         return { typedCharacters: text.length, retyped: await typeInto(payload.target, text) }
       }
       case 'swipe':
@@ -514,7 +577,7 @@ export function createIosUi(deps: IosUiDeps) {
         if (privateScreen) throw new PrivateDiagnostic('invalid-request', 'Accessibility output suppressed on a private screen')
         return { elements: await backend.describe() }
       case 'environment':
-        return { devServerUrl: config.devServerUrl, appId: config.appId }
+        return { devServerUrl: config.devServerUrl, appId: config.appId, display: config.display ?? null }
     }
   }
 
@@ -572,10 +635,9 @@ export function createIosUi(deps: IosUiDeps) {
         writeFileSync(join(deps.artifactsDir, name), await backend.screenshot())
         evidence.push({ kind: 'screenshot', path: `mobile/${name}`, label: `after: ${label}` })
       } catch (e) {
-        // A `screenshot` step with no picture has not done its one job. For
-        // any other action its own outcome stands: a missing picture is not
-        // a reason to fail a tap that worked.
-        if (kind === 'screenshot' && status === 'completed') {
+        // A pinned display promises matching evidence. Do not report a
+        // successful action if the display changed before capture.
+        if ((kind === 'screenshot' || config.display) && status === 'completed') {
           status = 'failed'
           failure = { code: 'command-failed', message: e instanceof Error ? e.message : String(e) }
         }
