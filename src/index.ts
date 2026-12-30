@@ -12,6 +12,10 @@ export type IosUiOptions = {
   appId: string
   axeBin?: string
   xcrunBin?: string
+  /** Pin AXe input, accessibility reads and screenshots to one active Duo display. */
+  display?: 'inner' | 'outer'
+  /** Public, non-secret arguments passed to the app on launch. */
+  launchArgs?: string[]
   devServerUrl?: string
   secretNames?: string[]
 }
@@ -26,6 +30,8 @@ export function iosUiExecutor(options: IosUiOptions) {
     defaults: {
       appId: options.appId,
       axeBin: options.axeBin ?? 'axe',
+      display: options.display ?? null,
+      launchArgs: options.launchArgs ?? [],
       xcrunBin: options.xcrunBin ?? 'xcrun',
       devServerUrl: options.devServerUrl ?? null,
       secretNames: options.secretNames ?? [],
