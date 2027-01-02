@@ -2,7 +2,7 @@
 // hold what each action sends to the tools and what it reports back. They do
 // not show that a scenario passes on a real simulator.
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -18,6 +18,21 @@ const axeOk = (result = null) => ok(JSON.stringify({ didError: false, data: { re
 const axeError = (code, message) => ok(JSON.stringify({ didError: true, error: { code, message } }))
 const node = (id, extra = {}) => ({ AXUniqueId: id, AXLabel: null, AXValue: null, type: 'Button', frame: { x: 0, y: 0, width: 10, height: 10 }, ...extra })
 
+/** Attest's evidence writer, keeping the files in memory and refusing the names Attest refuses. */
+function evidenceStore() {
+  const files = new Map()
+  return {
+    files,
+    async write(name, payload, format, options = {}) {
+      assert.match(name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+      const file = `${name}.${format}`
+      assert.ok(!files.has(file), `${file} was already written`)
+      files.set(file, Buffer.from(payload).toString())
+      return { kind: 'screenshot', path: `x/ios-ui/${file}`, label: options.label }
+    },
+  }
+}
+
 const roots = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
@@ -28,7 +43,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function simulator(opts = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ios-ui-test-'))
   roots.push(root)
-  const artifactsDir = join(root, 'artifacts', 'mobile')
+  const store = evidenceStore()
   const calls = []
   const drops = [...(opts.dropAfter ?? [])]
   let value = ''
@@ -67,27 +82,26 @@ function simulator(opts = {}) {
     } else calls.push(sub === 'gesture' ? args[3] : sub)
     return axeOk()
   }
-  const backend = simulatorBackend({ config: CONFIG, udid: 'UDID-1', disposable: opts.disposable ?? true, artifactsDir, run })
+  const backend = simulatorBackend({ config: CONFIG, udid: 'UDID-1', disposable: opts.disposable ?? true, workDir: root, run })
   const ui = createIosUi({
-    config: CONFIG, backend, artifactsDir: opts.unprovisioned ? '' : artifactsDir,
+    config: CONFIG, backend, evidence: opts.unprovisioned ? null : store,
     secret: (name) => ({ EMAIL, PASSWORD: 'hunter22' })[name],
     // A clock that advances only when the code under test sleeps.
     now: () => t, sleep: async (ms) => void (t += ms),
   })
   const act = (kind, payload = {}) => ui.execute({ executor: 'ios-ui', kind, payload })
-  return { act, calls, artifactsDir, pictures: () => (existsSync(artifactsDir) ? readdirSync(artifactsDir).filter((name) => name.endsWith('.png')) : []) }
+  return { act, calls, pictures: () => [...store.files.keys()] }
 }
 
 it('serializes backend input through capture so each row shows its own screen', async () => {
-  const artifactsDir = mkdtempSync(join(tmpdir(), 'ios-backend-test-'))
-  roots.push(artifactsDir)
+  const store = evidenceStore()
   let screen = 'initial'
   const backend = {
     async tap(target) { screen = target.id },
     async describe() { return [{ id: screen, frame: null }] },
     async screenshot() { return Buffer.from(screen) },
   }
-  const ui = createIosUi({ backend, artifactsDir, config: CONFIG, secret: () => undefined })
+  const ui = createIosUi({ backend, evidence: store, config: CONFIG, secret: () => undefined })
   const tap = (id) => ui.execute({
     executor: 'ios-ui',
     kind: 'tap',
@@ -95,8 +109,8 @@ it('serializes backend input through capture so each row shows its own screen', 
   })
   const rows = await Promise.all([tap('first'), tap('second')])
   assert.deepEqual(rows.map((row) => row.status), ['completed', 'completed'])
-  assert.equal(readFileSync(join(artifactsDir, '001-tap.png'), 'utf8'), 'first')
-  assert.equal(readFileSync(join(artifactsDir, '002-tap.png'), 'utf8'), 'second')
+  assert.equal(store.files.get('001-tap.png'), 'first')
+  assert.equal(store.files.get('002-tap.png'), 'second')
 })
 
 describe('ios-ui actions', () => {
@@ -105,7 +119,7 @@ describe('ios-ui actions', () => {
     const res = await sim.act('tap', { target: { id: 'example-submit' }, timeoutMs: 1000, label: 'Submit the sign-in form' })
     assert.equal(res.status, 'completed')
     assert.deepEqual(sim.calls, ['tap', 'screenshot'])
-    assert.deepEqual(res.evidence, [{ kind: 'screenshot', path: 'mobile/001-tap.png', label: 'after: Submit the sign-in form' }])
+    assert.deepEqual(res.evidence, [{ kind: 'screenshot', path: 'x/ios-ui/001-tap.png', label: 'after: Submit the sign-in form' }])
     assert.deepEqual(sim.pictures(), ['001-tap.png'])
     assert.equal(res.subAction.label, 'Submit the sign-in form')
   })
@@ -119,7 +133,7 @@ describe('ios-ui actions', () => {
     assert.deepEqual(sim.calls, ['tap', 'screenshot'])
     const missing = await sim.act('tap', { target: FIELD, ready: { id: 'absent' }, timeoutMs: 500 })
     assert.equal(missing.status, 'timeout')
-    assert.equal(missing.evidence[0].path, 'mobile/002-tap.png')
+    assert.equal(missing.evidence[0].path, 'x/ios-ui/002-tap.png')
   })
 
   it('reports a missing element with a kebab-case code Attest accepts, and a picture of the actual screen', async () => {
@@ -141,7 +155,7 @@ describe('ios-ui actions', () => {
     assert.equal(result.status, 'timeout')
     assert.deepEqual(budgets, [500, 100])
     assert.deepEqual(sim.calls, ['tap', 'screenshot'])
-    assert.equal(result.evidence[0].path, 'mobile/001-tap.png')
+    assert.equal(result.evidence[0].path, 'x/ios-ui/001-tap.png')
   })
 
   it('times out a wait whose element never appears, after its own deadline', async () => {

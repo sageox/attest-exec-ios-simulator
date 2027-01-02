@@ -9,7 +9,7 @@
  * cameroncooke/axe/axe`).
  */
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 export type Target = ({ id: string } | { label: string } | { value: string }) & { elementType?: string }
@@ -49,7 +49,10 @@ type AppConfig = {
   secretNames: string[]
 }
 type Config = AppConfig & { axeBin: string; xcrunBin: string }
-type Resources = { readonly env: Readonly<Record<string, string>> }
+type EvidenceWriter = {
+  write(name: string, payload: Uint8Array, format: 'png', options?: { label?: string }): Promise<EvidenceRef | undefined>
+}
+type Resources = { readonly env: Readonly<Record<string, string>>; readonly evidence: EvidenceWriter }
 type Action = { executor: string; kind: string; payload: Record<string, unknown> }
 type EvidenceRef = { kind: string; path: string; label?: string }
 type Outcome = {
@@ -230,7 +233,8 @@ export function simulatorBackend(deps: {
   config: Config
   udid: string
   disposable?: boolean
-  artifactsDir: string
+  /** This session's own folder, for the kept copy of the app and the capture in flight. '' when unprovisioned. */
+  workDir: string
   run: RunCommand
 }): IosUiBackend {
   const { config, udid, run } = deps
@@ -312,12 +316,12 @@ export function simulatorBackend(deps: {
     if (clearState && !deps.disposable) throw new ActionError('invalid-request', 'clean installs require a matching disposable simulator name and UDID')
     await terminate()
     if (clearState) {
-      if (!deps.artifactsDir) throw new ActionError('invalid-request', 'a clean install needs a provisioned session')
+      if (!deps.workDir) throw new ActionError('invalid-request', 'a clean install needs a provisioned session')
       // Uninstalling deletes the only copy of the app on the simulator, so keep
       // one for the session first. `cp -c` clones on APFS: no 150 MB copy.
       if (!appCopy) {
         const installed = (await simctl(['get_app_container', udid, config.appId, 'app'], LIFECYCLE_TIMEOUT_MS, `locating ${config.appId}`)).stdout.trim()
-        const keep = join(deps.artifactsDir, '..', '..', 'installed-app')
+        const keep = join(deps.workDir, 'installed-app')
         rmSync(keep, { recursive: true, force: true })
         mkdirSync(keep, { recursive: true })
         const copied = await run('cp', ['-Rc', installed, keep], { timeoutMs: INSTALL_TIMEOUT_MS })
@@ -342,7 +346,7 @@ export function simulatorBackend(deps: {
   }
 
   async function screenshot(): Promise<Buffer> {
-    const file = join(deps.artifactsDir, `.capture-${process.pid}.png`)
+    const file = join(deps.workDir, `.capture-${process.pid}.png`)
     try {
       await simctl(['io', udid, 'screenshot', '--type=png', file], CAPTURE_TIMEOUT_MS, 'screenshot')
       return readFileSync(file)
@@ -367,8 +371,8 @@ export function simulatorBackend(deps: {
 export type IosUiDeps = {
   config: AppConfig
   backend: IosUiBackend
-  /** Session directory for mobile evidence, or '' when unprovisioned. */
-  artifactsDir: string
+  /** Attest's evidence writer, or null when the session was not provisioned on a simulator. */
+  evidence: EvidenceWriter | null
   secret: (name: string) => string | undefined
   now?: () => number
   sleep?: (ms: number) => Promise<void>
@@ -530,7 +534,7 @@ export function createIosUi(deps: IosUiDeps) {
     })
     if (!KINDS.has(action.kind)) return refuse(`the ios-ui executor has no "${action.kind}" action`)
     const kind = action.kind as ActionKind
-    if (kind !== 'environment' && !deps.artifactsDir) {
+    if (kind !== 'environment' && !deps.evidence) {
       return refuse('this session was not provisioned on a simulator')
     }
 
@@ -566,11 +570,11 @@ export function createIosUi(deps: IosUiDeps) {
     }
     if (!privateScreen && (kind === 'screenshot' || DRIVE_ACTIONS.has(kind) || status !== 'completed')) {
       try {
-        mkdirSync(deps.artifactsDir, { recursive: true })
         seq += 1
-        const name = `${String(seq).padStart(3, '0')}-${kind}.png`
-        writeFileSync(join(deps.artifactsDir, name), await backend.screenshot())
-        evidence.push({ kind: 'screenshot', path: `mobile/${name}`, label: `after: ${label}` })
+        // Attest accepts lowercase names only.
+        const name = `${String(seq).padStart(3, '0')}-${kind.toLowerCase()}`
+        const ref = await deps.evidence?.write(name, await backend.screenshot(), 'png', { label: `after: ${label}` })
+        if (ref) evidence.push(ref)
       } catch (e) {
         // A `screenshot` step with no picture has not done its one job. For
         // any other action its own outcome stands: a missing picture is not
@@ -605,14 +609,13 @@ export function createIosUi(deps: IosUiDeps) {
 /** The factory Attest loads into the session bundle. */
 export const createIosUiExecutor = (config: Config, resources: Resources) => {
   const udid = resources.env.ATTEST_IOS_UDID ?? ''
-  const artifactsDir = resources.env.ATTEST_IOS_ARTIFACTS_DIR ?? ''
   const backend = simulatorBackend({
-    config, udid, artifactsDir, run: runCommand,
+    config, udid, workDir: resources.env.ATTEST_IOS_WORK_DIR ?? '', run: runCommand,
     disposable: /^Attest Actions [0-9a-f-]{36}$/i.test(resources.env.ATTEST_IOS_DEVICE_NAME ?? '')
       && udid === process.env.ATTEST_ACTIONS_DISPOSABLE_UDID,
   })
   return createIosUi({
-    config, backend, artifactsDir: udid ? artifactsDir : '',
+    config, backend, evidence: udid ? resources.evidence : null,
     secret: (name) => process.env[name],
   })
 }

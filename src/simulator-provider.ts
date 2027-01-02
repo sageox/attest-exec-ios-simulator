@@ -1,28 +1,14 @@
 /**
- * The macOS simulator backend: Attest's SessionProvider for a session that is a
- * process on this Mac with one booted iOS simulator.
+ * Boots the selected iOS simulator and checks the app is on it. Attest's host
+ * backend runs the session itself, in this process on this Mac.
  *
- * `provision` boots the selected simulator, checks the app is on it,
- * loads the session bundle Attest generated for this run and starts Attest's own
- * session daemon in this process.
- * Screenshots go back to Attest through the daemon client, as its contract
- * requires, never through a path the two happen to share.
- *
- * What it does not claim: it enforces no network allowlist and has no browser,
- * and says so in `capabilities`, so Attest refuses a project that needs either.
- * It leaves nothing behind that `attest prune` would reclaim. The simulator is
- * left booted, since it is a person's device and not this session's.
+ * The simulator is left booted, since it is a person's device and not this
+ * session's.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, statSync } from 'node:fs'
-import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
-import {
-  createDaemonSession, hostPathFor, loadBundle, materializeSessionFiles, readBundleManifest, sessionBundleDirOf,
-  type DaemonArtifact, type DaemonClient, type SessionProvider, type SessionSpec,
-} from '@sageox/attest'
+import type { SessionProvider } from '@sageox/attest'
+import { hostSessionProvider } from '@sageox/attest/backends/host'
 
 export type SimulatorProviderOptions = {
   /** A simulator's name as Xcode lists it, or its UDID. */
@@ -48,21 +34,6 @@ export function resolveSimulator(inventory: Inventory, device: string): Simulato
     throw new Error(`no available iOS simulator named or identified ${JSON.stringify(device)}. Available: ${names.join(', ') || 'none (install a simulator runtime in Xcode)'}`)
   }
   return { name: match.name, udid: match.udid }
-}
-
-/** What the session wrote for Attest to collect, as the daemon client lists it. */
-export function mobileArtifacts(mobileDir: string): DaemonArtifact[] {
-  if (!existsSync(mobileDir)) return []
-  return readdirSync(mobileDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => entry.name)
-    .sort()
-    .map((name) => ({
-      id: `mobile/${name}`,
-      kind: /\.png$/i.test(name) ? 'screenshot' : 'maestro-log',
-      name,
-      bytes: statSync(join(mobileDir, name)).size,
-    }))
 }
 
 /**
@@ -99,9 +70,6 @@ function exec(command: string, args: string[], timeoutMs: number): Promise<{ cod
 export function simulatorProvider(options: SimulatorProviderOptions): SessionProvider {
   const xcrun = options.xcrunBin ?? 'xcrun'
   let ready: Promise<Simulator> | undefined
-  // One simulator runs one flow at a time. Sessions queue here, so the run is
-  // serial whatever `--sessions` says.
-  let queue: Promise<void> = Promise.resolve()
 
   async function boot(): Promise<Simulator> {
     const listed = await exec(xcrun, ['simctl', 'list', 'devices', 'available', '--json'], SIMCTL_TIMEOUT_MS.list)
@@ -118,73 +86,17 @@ export function simulatorProvider(options: SimulatorProviderOptions): SessionPro
     return simulator
   }
 
-  return {
+  return hostSessionProvider({
     name: 'ios-simulator (macOS host)',
-    capabilities: { enforcesNetworkAllowlist: false, supportsRealBrowser: false },
-    async provision(spec: SessionSpec) {
-      let release: () => void = () => {}
-      const turn = queue
-      queue = new Promise((resolve) => { release = resolve })
-      await turn
-      let root: string | undefined
-      try {
-        // A failed boot is not remembered: the next session tries again.
-        ready ??= boot()
-        const simulator = await ready.catch((error: unknown) => { ready = undefined; throw error })
-        root = mkdtempSync(join(tmpdir(), 'attest-ios-'))
-        const hostRoot = join(root, 'session')
-        materializeSessionFiles(spec.files, hostRoot)
-        const bundleDir = hostPathFor(hostRoot, sessionBundleDirOf(spec.files))
-        const manifest = readBundleManifest(bundleDir)
-        const modules = await loadBundle(bundleDir, manifest)
-        const artifactsDir = join(root, 'artifacts')
-        const mobileDir = join(artifactsDir, 'mobile')
-        const daemon = await createDaemonSession({
-          sessionId: spec.sessionId, manifest, modules, artifactsDir, baseUrl: spec.baseUrl,
-          env: { ...(spec.env ?? {}), ATTEST_IOS_UDID: simulator.udid, ATTEST_IOS_DEVICE_NAME: simulator.name, ATTEST_IOS_ARTIFACTS_DIR: mobileDir },
-          secretNames: spec.secretNames ?? [],
-          // The session is this process, so its environment is this one.
-          resolveSecret: (name: string) => process.env[name],
-          ...(options.perInvocationTimeoutMs ? { perInvocationTimeoutMs: options.perInvocationTimeoutMs } : {}),
-        })
-        // The daemon serves a fixed set of artifact channels. `mobile/` is this
-        // backend's own, so its listing and reads are added here.
-        const client: DaemonClient = {
-          sessionId: daemon.sessionId,
-          health: () => daemon.health(),
-          inventory: () => daemon.inventory(),
-          invoke: (...args) => daemon.invoke(...args),
-          artifacts: () => [...daemon.artifacts(), ...mobileArtifacts(mobileDir)],
-          readArtifact: async (id) => {
-            const own = mobileArtifacts(mobileDir).find((artifact) => artifact.id === id)
-            return own ? new Uint8Array(await readFile(join(mobileDir, own.name))) : daemon.readArtifact(id)
-          },
-          prepareForCollection: () => daemon.prepareForCollection(),
-          dispose: () => daemon.dispose(),
-        }
-        const sessionRoot = root
-        let torn = false
-        return {
-          client,
-          async teardown() {
-            if (torn) return
-            torn = true
-            try {
-              await daemon.dispose()
-            } finally {
-              await rm(sessionRoot, { recursive: true, force: true }).finally(release)
-            }
-          },
-          diagnostics: [{ severity: 'info', code: 'mobile.simulator.device', message: `ran on ${simulator.name} (${simulator.udid})` }],
-        }
-      } catch (error) {
-        try {
-          if (root) await rm(root, { recursive: true, force: true })
-        } finally {
-          release()
-        }
-        throw error
+    ...(options.perInvocationTimeoutMs ? { perInvocationTimeoutMs: options.perInvocationTimeoutMs } : {}),
+    async prepare({ dir }) {
+      // A failed boot is not remembered: the next session tries again.
+      ready ??= boot()
+      const simulator = await ready.catch((error: unknown) => { ready = undefined; throw error })
+      return {
+        env: { ATTEST_IOS_UDID: simulator.udid, ATTEST_IOS_DEVICE_NAME: simulator.name, ATTEST_IOS_WORK_DIR: dir },
+        diagnostics: [{ severity: 'info', code: 'mobile.simulator.device', message: `ran on ${simulator.name} (${simulator.udid})` }],
       }
     },
-  }
+  })
 }
