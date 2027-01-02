@@ -27,18 +27,13 @@ archive="$(pwd)/$(npm pack --silent)"
 cd "$(mktemp -d)"
 npm init -y
 npm pkg set type=module
-npm pkg set 'overrides.@ai-sdk/provider-utils@3.undici=6.29.2'
-npm install @sageox/attest@0.4.0 "$archive"
+npm install @sageox/attest "$archive"
 cp -R node_modules/@sageox/attest-exec-ios-simulator/example settings
 xcrun simctl list devices available
 export ATTEST_MOBILE_DEVICE="<dedicated simulator UDID>"
 npx attest compile --app settings --strict
 npx attest exec --app settings --sessions 1 --no-serve
 ```
-
-The override selects Undici 6.29.2 for a transitive dependency of Attest
-0.4.0. npm applies overrides from the root project. The command above is
-for the empty example project only.
 
 Open the printed run directory with `npx attest report <run-directory>`.
 Inspect the launch, tap and final screenshot rows. To check a failure, change

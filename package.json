@@ -16,7 +16,7 @@
     "prepack": "npm run build",
     "test": "node --test ios-ui.test.mjs"
   },
-  "peerDependencies": { "@sageox/attest": "^0.4.0" },
+  "peerDependencies": { "@sageox/attest": ">=0.5.4 <0.6.0" },
   "overrides": { "@ai-sdk/provider-utils@3": { "undici": "6.29.2" } },
   "devDependencies": {
     "@types/node": "^22.0.0",
